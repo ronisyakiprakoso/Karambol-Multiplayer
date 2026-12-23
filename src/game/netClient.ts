@@ -39,7 +39,17 @@ interface HttpRoomResponse {
   kicked?: boolean;
 }
 
-const HTTP_TIMEOUT_MS = 8000;
+interface FetchResult {
+  status: number;
+  ok: boolean;
+  redirected: boolean;
+  isJson: boolean;
+  contentType: string;
+  data: HttpRoomResponse;
+}
+
+const HTTP_TIMEOUT_MS = 7000;
+const WS_CONNECT_TIMEOUT_MS = 5500;
 
 export class CarromNetClient {
   private ws: WebSocket | null = null;
@@ -66,28 +76,174 @@ export class CarromNetClient {
     this.callbacks.onConnectionChange(this.wsOpen || this.httpConnected);
   }
 
-  private async fetchJson(url: string, init: RequestInit): Promise<{ status: number; data: HttpRoomResponse }> {
+  private async fetchJson(url: string, init: RequestInit): Promise<FetchResult> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), HTTP_TIMEOUT_MS);
     try {
       const res = await fetch(url, {
         ...init,
+        credentials: 'same-origin',
+        cache: 'no-store',
         signal: controller.signal,
         headers: {
+          Accept: 'application/json',
           'Content-Type': 'application/json',
           ...(init.headers || {}),
         },
       });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const isJson = contentType.includes('application/json');
       let data: HttpRoomResponse = {};
-      try {
-        data = (await res.json()) as HttpRoomResponse;
-      } catch {
-        data = {};
+      if (isJson) {
+        try {
+          data = (await res.json()) as HttpRoomResponse;
+        } catch {
+          data = {};
+        }
       }
-      return { status: res.status, data };
+      return {
+        status: res.status,
+        ok: res.ok,
+        redirected: res.redirected,
+        isJson,
+        contentType,
+        data,
+      };
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private describeHttpFailure(action: string, res: FetchResult): string {
+    if (res.data.error) return res.data.error;
+    if (res.redirected) {
+      return `Gagal ${action}: sesi preview teralihkan. Muat ulang halaman lalu coba lagi.`;
+    }
+    if (!res.isJson) {
+      return `Gagal ${action}: server tidak merespons JSON (HTTP ${res.status}).`;
+    }
+    return `Gagal ${action} (HTTP ${res.status}). Coba lagi.`;
+  }
+
+  private enterRoomViaWs(
+    msg: Extract<ClientToServerMsg, { type: 'create_room' | 'join_room' }>,
+    name: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    return new Promise((resolve) => {
+      if (this.ws) {
+        try {
+          this.ws.close();
+        } catch {
+          // ignore
+        }
+        this.ws = null;
+        this.wsOpen = false;
+      }
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(this.getWsUrl());
+      } catch {
+        resolve({ ok: false, error: 'Koneksi WebSocket tidak tersedia.' });
+        return;
+      }
+
+      let settled = false;
+      let pendingWelcome: Extract<ServerToClientMsg, { type: 'welcome' }> | null = null;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        resolve({ ok: false, error: 'Koneksi WebSocket timeout.' });
+      }, WS_CONNECT_TIMEOUT_MS);
+
+      const finish = (result: { ok: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(result);
+      };
+
+      this.ws = ws;
+      this.intentionalClose = false;
+
+      ws.onopen = () => {
+        this.wsOpen = true;
+        this.wsReconnectAttempts = 0;
+        this.stopPolling();
+        this.notifyConnection();
+        ws.send(JSON.stringify(msg));
+      };
+
+      ws.onmessage = (event) => {
+        let incoming: ServerToClientMsg;
+        try {
+          incoming = JSON.parse(String(event.data)) as ServerToClientMsg;
+        } catch {
+          return;
+        }
+        if (incoming.type === 'welcome') {
+          pendingWelcome = incoming;
+          this.session = {
+            roomCode: incoming.roomCode,
+            name,
+            token: incoming.token,
+            slotId: incoming.slotId,
+            status: 'LOBBY',
+          };
+          this.callbacks.onWelcome(incoming);
+          return;
+        }
+        if (incoming.type === 'room_state') {
+          if (this.session) {
+            this.session.status = incoming.room.status;
+          }
+          this.callbacks.onRoomState(incoming);
+          if (!settled && pendingWelcome) {
+            // Re-bind normal message handler after initial entry succeeds
+            this.attachActiveSocketHandlers(ws);
+            finish({ ok: true });
+          }
+          return;
+        }
+        if (incoming.type === 'game_frame') {
+          if (this.session) {
+            this.session.status = incoming.frame.status;
+          }
+          this.callbacks.onGameFrame(incoming);
+          return;
+        }
+        if (incoming.type === 'error') {
+          if (!settled) {
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            finish({ ok: false, error: incoming.message });
+          } else {
+            this.callbacks.onError(incoming.message);
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        // handled in onclose
+      };
+
+      ws.onclose = () => {
+        this.wsOpen = false;
+        if (this.ws === ws) this.ws = null;
+        this.notifyConnection();
+        if (!settled) {
+          finish({ ok: false, error: 'Koneksi WebSocket ditutup oleh server.' });
+        }
+      };
+    });
   }
 
   public async createRoom(opts: {
@@ -97,21 +253,53 @@ export class CarromNetClient {
     difficulty: BotDifficulty;
   }): Promise<boolean> {
     this.intentionalClose = false;
+    let httpFailure = 'Tidak dapat terhubung ke server.';
+
     try {
-      const { status, data } = await this.fetchJson('/api/rooms', {
+      const res = await this.fetchJson('/api/rooms', {
         method: 'POST',
         body: JSON.stringify(opts),
       });
-      if (status >= 400 || !data.roomCode || !data.token || !data.room || typeof data.slotId !== 'number') {
-        this.callbacks.onError(data.error || 'Gagal membuat room. Coba lagi.');
+      if (
+        res.ok &&
+        res.isJson &&
+        res.data.roomCode &&
+        res.data.token &&
+        res.data.room &&
+        typeof res.data.slotId === 'number'
+      ) {
+        this.applyHttpEnterRoom(res.data, opts.name);
+        return true;
+      }
+      // Real server-side error (e.g. server full) — show directly without retrying WS
+      if (res.isJson && res.data.error && res.status >= 400 && res.status !== 404 && res.status !== 405) {
+        this.callbacks.onError(res.data.error);
         return false;
       }
-      this.applyHttpEnterRoom(data, opts.name);
-      return true;
+      httpFailure = this.describeHttpFailure('membuat room', res);
     } catch {
-      this.callbacks.onError('Tidak dapat terhubung ke server. Periksa koneksi lalu coba lagi.');
-      return false;
+      httpFailure = 'Gagal menghubungi server via HTTP.';
     }
+
+    // Automatic fallback to direct WebSocket create_room if HTTP endpoint fails or is redirected
+    const wsRes = await this.enterRoomViaWs(
+      {
+        type: 'create_room',
+        name: opts.name,
+        playerCount: opts.playerCount,
+        mode: opts.mode,
+        difficulty: opts.difficulty,
+      },
+      opts.name
+    );
+    if (wsRes.ok) {
+      return true;
+    }
+
+    this.callbacks.onError(
+      `${httpFailure}${wsRes.error ? ` (${wsRes.error})` : ''}`
+    );
+    return false;
   }
 
   public async joinRoom(code: string, name: string): Promise<boolean> {
@@ -121,21 +309,51 @@ export class CarromNetClient {
       this.callbacks.onError('Kode room tidak valid.');
       return false;
     }
+
+    let httpFailure = 'Tidak dapat terhubung ke server.';
     try {
-      const { status, data } = await this.fetchJson('/api/rooms/join', {
+      const res = await this.fetchJson('/api/rooms/join', {
         method: 'POST',
         body: JSON.stringify({ code: cleanCode, name }),
       });
-      if (status >= 400 || !data.roomCode || !data.token || !data.room || typeof data.slotId !== 'number') {
-        this.callbacks.onError(data.error || 'Gagal bergabung ke room.');
+      if (
+        res.ok &&
+        res.isJson &&
+        res.data.roomCode &&
+        res.data.token &&
+        res.data.room &&
+        typeof res.data.slotId === 'number'
+      ) {
+        this.applyHttpEnterRoom(res.data, name);
+        return true;
+      }
+      if (res.isJson && res.data.error && res.status >= 400 && res.status !== 405) {
+        this.callbacks.onError(res.data.error);
         return false;
       }
-      this.applyHttpEnterRoom(data, name);
-      return true;
+      httpFailure = this.describeHttpFailure('bergabung ke room', res);
     } catch {
-      this.callbacks.onError('Tidak dapat terhubung ke server. Periksa koneksi lalu coba lagi.');
-      return false;
+      httpFailure = 'Gagal menghubungi server via HTTP.';
     }
+
+    const wsRes = await this.enterRoomViaWs(
+      {
+        type: 'join_room',
+        code: cleanCode,
+        name,
+      },
+      name
+    );
+    if (wsRes.ok) {
+      return true;
+    }
+
+    this.callbacks.onError(
+      wsRes.error && !wsRes.error.includes('WebSocket')
+        ? wsRes.error
+        : `${httpFailure}${wsRes.error ? ` (${wsRes.error})` : ''}`
+    );
+    return false;
   }
 
   private applyHttpEnterRoom(data: HttpRoomResponse, name: string): void {
@@ -170,37 +388,7 @@ export class CarromNetClient {
     this.connect();
   }
 
-  public connect(): void {
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-    if (!this.session) return;
-    this.intentionalClose = false;
-
-    let ws: WebSocket;
-    try {
-      ws = new WebSocket(this.getWsUrl());
-    } catch {
-      this.ensurePollingActive();
-      return;
-    }
-    this.ws = ws;
-
-    ws.onopen = () => {
-      this.wsOpen = true;
-      this.wsReconnectAttempts = 0;
-      this.stopPolling();
-      this.notifyConnection();
-      if (this.session) {
-        this.sendImmediate({
-          type: 'join_room',
-          code: this.session.roomCode,
-          name: this.session.name,
-          reconnectToken: this.session.token,
-        });
-      }
-    };
-
+  private attachActiveSocketHandlers(ws: WebSocket): void {
     ws.onmessage = (event) => {
       let msg: ServerToClientMsg;
       try {
@@ -252,11 +440,10 @@ export class CarromNetClient {
 
     ws.onclose = () => {
       this.wsOpen = false;
-      this.ws = null;
+      if (this.ws === ws) this.ws = null;
       this.notifyConnection();
       if (!this.intentionalClose && this.session) {
         this.ensurePollingActive();
-        // Back off gently so blocked WS proxies don't spam console or CPU
         this.wsReconnectAttempts += 1;
         if (this.wsReconnectAttempts <= 4) {
           const delay = 2000 * this.wsReconnectAttempts;
@@ -266,8 +453,42 @@ export class CarromNetClient {
     };
 
     ws.onerror = () => {
-      // onclose immediately follows and switches cleanly to HTTP polling
+      // handled in onclose
     };
+  }
+
+  public connect(): void {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    if (!this.session) return;
+    this.intentionalClose = false;
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.getWsUrl());
+    } catch {
+      this.ensurePollingActive();
+      return;
+    }
+    this.ws = ws;
+
+    ws.onopen = () => {
+      this.wsOpen = true;
+      this.wsReconnectAttempts = 0;
+      this.stopPolling();
+      this.notifyConnection();
+      if (this.session) {
+        this.sendImmediate({
+          type: 'join_room',
+          code: this.session.roomCode,
+          name: this.session.name,
+          reconnectToken: this.session.token,
+        });
+      }
+    };
+
+    this.attachActiveSocketHandlers(ws);
   }
 
   private ensurePollingActive(): void {
@@ -296,7 +517,7 @@ export class CarromNetClient {
     const active = this.session;
     this.pollInFlight = true;
     try {
-      const { status, data } = await this.fetchJson(
+      const res = await this.fetchJson(
         `/api/rooms/${encodeURIComponent(active.roomCode)}/state`,
         {
           method: 'GET',
@@ -304,19 +525,19 @@ export class CarromNetClient {
         }
       );
       if (!this.session || this.session.token !== active.token || this.wsOpen) return;
-      if (status === 404 && data.kicked) {
+      if (res.status === 404 && res.isJson && res.data.kicked) {
         this.clearSessionInternal();
-        this.callbacks.onError(data.error || 'Anda keluar dari room.');
+        this.callbacks.onError(res.data.error || 'Anda keluar dari room.');
         this.callbacks.onLeftRoom();
         return;
       }
-      if (status < 400 && data.room) {
+      if (res.ok && res.isJson && res.data.room) {
         this.httpConnected = true;
-        this.session.status = data.room.status;
+        this.session.status = res.data.room.status;
         this.notifyConnection();
-        this.callbacks.onRoomState({ type: 'room_state', room: data.room });
-        if (data.frame) {
-          this.callbacks.onGameFrame({ type: 'game_frame', frame: data.frame });
+        this.callbacks.onRoomState({ type: 'room_state', room: res.data.room });
+        if (res.data.frame) {
+          this.callbacks.onGameFrame({ type: 'game_frame', frame: res.data.frame });
         }
       }
     } catch {
@@ -333,10 +554,9 @@ export class CarromNetClient {
   private async sendViaHttp(msg: ClientToServerMsg): Promise<void> {
     const active = this.session;
     if (!active) return;
-    // Skip high-frequency aim previews on HTTP fallback to keep requests light
     if (msg.type === 'aim_update') return;
     try {
-      const { status, data } = await this.fetchJson(
+      const res = await this.fetchJson(
         `/api/rooms/${encodeURIComponent(active.roomCode)}/action`,
         {
           method: 'POST',
@@ -344,21 +564,21 @@ export class CarromNetClient {
           body: JSON.stringify(msg),
         }
       );
-      if (status >= 400) {
-        this.callbacks.onError(data.error || 'Gagal menjalankan aksi.');
+      if (!res.ok || !res.isJson) {
+        this.callbacks.onError(res.data.error || 'Gagal menjalankan aksi.');
         return;
       }
-      if (data.left) {
+      if (res.data.left) {
         this.clearSessionInternal();
         this.callbacks.onLeftRoom();
         return;
       }
-      if (data.room && this.session && this.session.token === active.token) {
-        this.session.status = data.room.status;
-        this.callbacks.onRoomState({ type: 'room_state', room: data.room });
+      if (res.data.room && this.session && this.session.token === active.token) {
+        this.session.status = res.data.room.status;
+        this.callbacks.onRoomState({ type: 'room_state', room: res.data.room });
       }
-      if (data.frame && this.session && this.session.token === active.token) {
-        this.callbacks.onGameFrame({ type: 'game_frame', frame: data.frame });
+      if (res.data.frame && this.session && this.session.token === active.token) {
+        this.callbacks.onGameFrame({ type: 'game_frame', frame: res.data.frame });
       }
     } catch {
       this.callbacks.onError('Koneksi ke room terputus sementara.');

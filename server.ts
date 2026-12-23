@@ -16,6 +16,24 @@ async function bootstrap() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '16kb' }));
+  app.use(
+    (
+      err: { status?: number; type?: string } | null,
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err && (err.type === 'entity.parse.failed' || err.status === 400)) {
+        res.status(400).json({ error: 'Format permintaan tidak valid.' });
+        return;
+      }
+      if (err && err.type === 'entity.too.large') {
+        res.status(413).json({ error: 'Ukuran data terlalu besar.' });
+        return;
+      }
+      next(err);
+    }
+  );
 
   const server = http.createServer(app);
   const roomManager = new CarromRoomManager();
