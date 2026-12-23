@@ -1,0 +1,6 @@
+{
+  "name": "Pesta Jari",
+  "description": "Game pesta multiplayer 2 sampai 4 pemain dalam 1 smartphone, lengkap dengan lawan Bot cerdas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
