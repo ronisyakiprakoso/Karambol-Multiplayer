@@ -1,28 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PauseModal, PlayingHud, VictoryModal } from './components/GameOverlays';
-import { RoomLobby } from './components/RoomLobby';
 import { TitleScreen } from './components/TitleScreen';
+import { soundEngine } from './game/audio';
 import { CarromEngine } from './game/engine';
-import { CarromNetClient } from './game/netClient';
-import type { RoomLobbyState } from './game/netTypes';
 import { loadPrefs, loadStats, savePrefs, type CarromStats } from './game/storage';
 import type { BotDifficulty, CarromMode, HudSnapshot } from './game/types';
 
 const TABLETOP_IMG = '/src/assets/images/game_tabletop_felt_1798038352128.jpg';
 
 const INITIAL_PREFS = loadPrefs();
-
-function getInviteCodeFromUrl(): string {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    const raw = params.get('room') || '';
-    return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
-  } catch {
-    return '';
-  }
-}
-
-const INVITE_CODE = getInviteCodeFromUrl();
 
 const INITIAL_SNAPSHOT: HudSnapshot = {
   screen: 'TITLE_MENU',
@@ -44,13 +30,13 @@ const INITIAL_SNAPSHOT: HudSnapshot = {
   winnerIds: [],
   winningTeam: null,
   muted: INITIAL_PREFS.muted,
+  musicMuted: INITIAL_PREFS.musicMuted,
   turnNumber: 1,
 };
 
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<CarromEngine | null>(null);
-  const netRef = useRef<CarromNetClient | null>(null);
 
   const [snapshot, setSnapshot] = useState<HudSnapshot>(INITIAL_SNAPSHOT);
   const [playerCount, setPlayerCount] = useState<number>(INITIAL_PREFS.playerCount);
@@ -60,17 +46,6 @@ export default function App() {
   const [stats, setStats] = useState<CarromStats>(() => loadStats());
   const [bgFailed, setBgFailed] = useState(false);
 
-  // Online Room state
-  const [room, setRoom] = useState<RoomLobbyState | null>(null);
-  const [mySlotId, setMySlotId] = useState<number | null>(null);
-  const [netConnected, setNetConnected] = useState(false);
-  const [netError, setNetError] = useState<string | null>(null);
-  const [netBusy, setNetBusy] = useState<'create' | 'join' | null>(null);
-  const prevRoomStatusRef = useRef<RoomLobbyState['status'] | null>(null);
-
-  const isOnline = room !== null;
-  const isHost = Boolean(room && mySlotId === room.hostSlotId);
-
   // Sync local prefs to localStorage
   useEffect(() => {
     savePrefs({
@@ -79,8 +54,24 @@ export default function App() {
       difficulty,
       mode,
       muted: snapshot.muted,
+      musicMuted: snapshot.musicMuted,
     });
-  }, [playerCount, botFlags, difficulty, mode, snapshot.muted]);
+  }, [playerCount, botFlags, difficulty, mode, snapshot.muted, snapshot.musicMuted]);
+
+  // Unlock background music smoothly on first user interaction (autoplay policy)
+  useEffect(() => {
+    const unlockOnce = () => {
+      soundEngine.unlock();
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+    };
+    window.addEventListener('pointerdown', unlockOnce, { passive: true });
+    window.addEventListener('keydown', unlockOnce);
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+    };
+  }, []);
 
   // Mount isolated Carrom canvas engine once
   useEffect(() => {
@@ -95,26 +86,13 @@ export default function App() {
     });
     engineRef.current = engine;
     engine.setMuted(INITIAL_PREFS.muted);
+    engine.setMusicMuted(INITIAL_PREFS.musicMuted);
     engine.applyConfig(
       INITIAL_PREFS.playerCount,
       INITIAL_PREFS.botFlags,
       INITIAL_PREFS.difficulty,
       INITIAL_PREFS.mode
     );
-    engine.setNetworkCallbacks({
-      onAim: (strikerPos, aimAngle, pullPower, showAimPreview) => {
-        netRef.current?.send({
-          type: 'aim_update',
-          strikerPos,
-          aimAngle,
-          pullPower,
-          showAimPreview,
-        });
-      },
-      onFire: (angle, power) => {
-        netRef.current?.send({ type: 'fire', angle, power });
-      },
-    });
     engine.start();
 
     const ro = new ResizeObserver(() => engine.resize());
@@ -134,62 +112,9 @@ export default function App() {
     };
   }, []);
 
-  // Mount WebSocket client once
   useEffect(() => {
-    const client = new CarromNetClient({
-      onWelcome: (info) => {
-        setMySlotId(info.slotId);
-        setNetError(null);
-        engineRef.current?.setOnlineMode(true, info.slotId);
-      },
-      onRoomState: (msg) => {
-        const prevStatus = prevRoomStatusRef.current;
-        prevRoomStatusRef.current = msg.room.status;
-        setRoom(msg.room);
-        if (msg.room.status === 'LOBBY' && prevStatus !== null && prevStatus !== 'LOBBY') {
-          engineRef.current?.returnToTitle();
-        }
-      },
-      onGameFrame: (msg) => {
-        engineRef.current?.applyNetworkFrame(msg.frame);
-      },
-      onAimUpdate: (msg) => {
-        engineRef.current?.applyRemoteAim(
-          msg.slotId,
-          msg.strikerPos,
-          msg.aimAngle,
-          msg.pullPower,
-          msg.showAimPreview,
-          msg.strikerOverlapping
-        );
-      },
-      onError: (message) => {
-        setNetError(message);
-      },
-      onLeftRoom: () => {
-        prevRoomStatusRef.current = null;
-        setRoom(null);
-        setMySlotId(null);
-        setNetBusy(null);
-        engineRef.current?.setOnlineMode(false, null);
-        engineRef.current?.returnToTitle();
-      },
-      onConnectionChange: (connected) => {
-        setNetConnected(connected);
-      },
-    });
-    netRef.current = client;
-    return () => {
-      client.disconnect();
-      netRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!isOnline) {
-      engineRef.current?.applyConfig(playerCount, botFlags, difficulty, mode);
-    }
-  }, [playerCount, botFlags, difficulty, mode, isOnline]);
+    engineRef.current?.applyConfig(playerCount, botFlags, difficulty, mode);
+  }, [playerCount, botFlags, difficulty, mode]);
 
   const handleChangePlayerCount = useCallback((cnt: number) => {
     setPlayerCount(cnt);
@@ -207,55 +132,15 @@ export default function App() {
   }, []);
 
   const handleStartLocal = useCallback(() => {
-    engineRef.current?.setOnlineMode(false, null);
     engineRef.current?.startMatch(playerCount, botFlags, difficulty, mode);
   }, [playerCount, botFlags, difficulty, mode]);
 
-  const handleCreateRoom = useCallback(
-    async (name: string) => {
-      if (!netRef.current || netBusy) return;
-      setNetError(null);
-      setNetBusy('create');
-      try {
-        await netRef.current.createRoom({
-          name,
-          playerCount,
-          mode: playerCount === 3 ? 'points' : mode,
-          difficulty,
-        });
-      } finally {
-        setNetBusy(null);
-      }
-    },
-    [playerCount, mode, difficulty, netBusy]
-  );
-
-  const handleJoinRoom = useCallback(
-    async (code: string, name: string) => {
-      if (!netRef.current || netBusy) return;
-      setNetError(null);
-      setNetBusy('join');
-      try {
-        await netRef.current.joinRoom(code, name);
-      } finally {
-        setNetBusy(null);
-      }
-    },
-    [netBusy]
-  );
-
-  const handleLeaveRoom = useCallback(() => {
-    netRef.current?.send({ type: 'leave_room' });
-    prevRoomStatusRef.current = null;
-    setRoom(null);
-    setMySlotId(null);
-    setNetBusy(null);
-    engineRef.current?.setOnlineMode(false, null);
-    engineRef.current?.returnToTitle();
-  }, []);
-
   const handleToggleMute = useCallback(() => {
     engineRef.current?.toggleMute();
+  }, []);
+
+  const handleToggleMusic = useCallback(() => {
+    engineRef.current?.toggleMusic();
   }, []);
 
   const handleSliderChange = useCallback((norm: number) => {
@@ -277,15 +162,12 @@ export default function App() {
     ]);
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const activeTag = document.activeElement?.tagName;
-      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
-
-      if (snapshot.screen === 'TITLE_MENU' && !room && !e.repeat && (e.code === 'Enter' || e.code === 'Space')) {
+      if (snapshot.screen === 'TITLE_MENU' && !e.repeat && (e.code === 'Enter' || e.code === 'Space')) {
         e.preventDefault();
         handleStartLocal();
         return;
       }
-      if (e.code === 'Escape' && !e.repeat && !isOnline) {
+      if (e.code === 'Escape' && !e.repeat) {
         if (snapshot.screen === 'PLAYING') {
           engineRef.current?.pauseGame();
         } else if (snapshot.screen === 'PAUSED') {
@@ -313,7 +195,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [snapshot.screen, handleStartLocal, room, isOnline]);
+  }, [snapshot.screen, handleStartLocal]);
 
   // Direct canvas slingshot / hover aim pointer handlers
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -335,12 +217,10 @@ export default function App() {
     engineRef.current?.handlePointerUp(e.pointerId);
   };
 
-  const isInLobby = Boolean(room && room.status === 'LOBBY');
   const isPlayView =
-    !isInLobby &&
-    (snapshot.screen === 'PLAYING' ||
-      snapshot.screen === 'PAUSED' ||
-      snapshot.screen === 'GAME_OVER');
+    snapshot.screen === 'PLAYING' ||
+    snapshot.screen === 'PAUSED' ||
+    snapshot.screen === 'GAME_OVER';
 
   return (
     <main className="relative w-screen h-[100dvh] overflow-hidden tabletop-fallback select-none">
@@ -385,48 +265,23 @@ export default function App() {
         </div>
       </div>
 
-      {/* Title Screen (hidden when in room lobby or active play) */}
-      {!room && snapshot.screen === 'TITLE_MENU' && (
+      {/* Title Screen */}
+      {snapshot.screen === 'TITLE_MENU' && (
         <TitleScreen
           playerCount={playerCount}
           botFlags={botFlags}
           difficulty={difficulty}
           mode={mode}
           muted={snapshot.muted}
+          musicMuted={snapshot.musicMuted}
           stats={stats}
-          initialTab={INVITE_CODE ? 'online' : 'local'}
-          initialRoomCode={INVITE_CODE}
-          netError={netError}
-          netBusy={netBusy}
-          onClearNetError={() => setNetError(null)}
           onChangePlayerCount={handleChangePlayerCount}
           onToggleBot={handleToggleBot}
           onChangeDifficulty={setDifficulty}
           onChangeMode={setMode}
           onToggleMute={handleToggleMute}
+          onToggleMusic={handleToggleMusic}
           onStartLocal={handleStartLocal}
-          onCreateRoom={handleCreateRoom}
-          onJoinRoom={handleJoinRoom}
-        />
-      )}
-
-      {/* Real-time Room Lobby */}
-      {isInLobby && room && (
-        <RoomLobby
-          room={room}
-          mySlotId={mySlotId ?? room.hostSlotId}
-          connected={netConnected}
-          onUpdateSettings={(patch) =>
-            netRef.current?.send({ type: 'update_settings', ...patch })
-          }
-          onToggleBot={(slotId) =>
-            netRef.current?.send({ type: 'toggle_slot_bot', slotId })
-          }
-          onKickSlot={(slotId) =>
-            netRef.current?.send({ type: 'kick_slot', slotId })
-          }
-          onStart={() => netRef.current?.send({ type: 'start_game' })}
-          onLeave={handleLeaveRoom}
         />
       )}
 
@@ -434,55 +289,32 @@ export default function App() {
       {isPlayView && (
         <PlayingHud
           snapshot={snapshot}
-          isOnline={isOnline}
-          mySlotId={mySlotId}
-          roomCode={room?.code ?? null}
           onSliderChange={handleSliderChange}
-          onPause={() => {
-            if (isOnline) {
-              handleLeaveRoom();
-            } else {
-              engineRef.current?.pauseGame();
-            }
-          }}
+          onPause={() => engineRef.current?.pauseGame()}
           onToggleMute={handleToggleMute}
+          onToggleMusic={handleToggleMusic}
         />
       )}
 
-      {/* Pause Modal (local mode) */}
-      {!isOnline && snapshot.screen === 'PAUSED' && (
+      {/* Pause Modal */}
+      {snapshot.screen === 'PAUSED' && (
         <PauseModal
           muted={snapshot.muted}
+          musicMuted={snapshot.musicMuted}
           onResume={() => engineRef.current?.resumeGame()}
           onRematch={() => engineRef.current?.rematch()}
           onHome={() => engineRef.current?.returnToTitle()}
           onToggleMute={handleToggleMute}
+          onToggleMusic={handleToggleMusic}
         />
       )}
 
       {/* Victory Modal */}
-      {snapshot.screen === 'GAME_OVER' && !isInLobby && (
+      {snapshot.screen === 'GAME_OVER' && (
         <VictoryModal
           snapshot={snapshot}
-          isOnline={isOnline}
-          isHost={isHost}
-          onRematch={() => {
-            if (isOnline) {
-              netRef.current?.send({ type: 'rematch' });
-            } else {
-              engineRef.current?.rematch();
-            }
-          }}
-          onBackLobby={
-            isOnline ? () => netRef.current?.send({ type: 'return_lobby' }) : undefined
-          }
-          onHome={() => {
-            if (isOnline) {
-              handleLeaveRoom();
-            } else {
-              engineRef.current?.returnToTitle();
-            }
-          }}
+          onRematch={() => engineRef.current?.rematch()}
+          onHome={() => engineRef.current?.returnToTitle()}
         />
       )}
     </main>

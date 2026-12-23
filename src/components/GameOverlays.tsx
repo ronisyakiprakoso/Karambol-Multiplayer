@@ -1,4 +1,4 @@
-import { Bot, Crown, Home, LogOut, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
+import { Bot, Crown, Home, Music, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
 import type { HudSnapshot, PlayerSnapshot } from '../game/types';
 
 interface PlayerChipProps {
@@ -6,7 +6,6 @@ interface PlayerChipProps {
   isActive: boolean;
   mode: 'points' | 'classic';
   rotated?: boolean;
-  isMe?: boolean;
 }
 
 export function PlayerChip({
@@ -14,9 +13,7 @@ export function PlayerChip({
   isActive,
   mode,
   rotated = false,
-  isMe = false,
 }: PlayerChipProps) {
-  const displayName = player.name ? player.name : player.label;
   return (
     <div
       className={`rounded-xl border px-2.5 py-1.5 flex items-center gap-2 transition-all duration-150 ${
@@ -33,13 +30,9 @@ export function PlayerChip({
         style={{ backgroundColor: player.color }}
       />
       <div className="flex items-center gap-1 min-w-0">
-        <span className="font-display text-xs font-bold text-[#fef7e6] whitespace-nowrap truncate max-w-[82px]">
-          {displayName}
-          {isMe ? ' •' : ''}
+        <span className="font-display text-xs font-bold text-[#fef7e6] whitespace-nowrap">
+          {player.label}
         </span>
-        {player.isHost && (
-          <Crown className="w-3 h-3 text-[#fde047] fill-current shrink-0" aria-label="Room Master" />
-        )}
         {player.isBot && <Bot className="w-3 h-3 text-[#d6a95e] shrink-0" aria-label="Bot" />}
         {mode === 'classic' && (
           <span
@@ -60,32 +53,25 @@ export function PlayerChip({
 
 interface PlayingHudProps {
   snapshot: HudSnapshot;
-  isOnline?: boolean;
-  mySlotId?: number | null;
-  roomCode?: string | null;
   onSliderChange: (norm: number) => void;
   onPause: () => void;
   onToggleMute: () => void;
+  onToggleMusic: () => void;
 }
 
 export function PlayingHud({
   snapshot,
-  isOnline = false,
-  mySlotId = null,
-  roomCode = null,
   onSliderChange,
   onPause,
   onToggleMute,
+  onToggleMusic,
 }: PlayingHudProps) {
   const current = snapshot.players.find((p) => p.id === snapshot.currentTurnId);
-  const isMyTurn = isOnline
-    ? Boolean(current && !current.isBot && current.id === mySlotId && snapshot.turnPhase === 'aiming')
-    : Boolean(current && !current.isBot && snapshot.turnPhase === 'aiming');
+  const isHumanTurn = Boolean(current && !current.isBot && snapshot.turnPhase === 'aiming');
 
   const topPlayers = snapshot.players.filter((p) => p.seat === 'top');
   const sidePlayers = snapshot.players.filter((p) => p.seat === 'left' || p.seat === 'right');
   const bottomPlayers = snapshot.players.filter((p) => p.seat === 'bottom');
-  const currentLabel = current?.name || current?.label || '';
 
   return (
     <>
@@ -93,9 +79,6 @@ export function PlayingHud({
       <div className="fixed top-2.5 inset-x-3 z-20 flex items-center justify-between gap-2 pointer-events-none">
         <div className="flex items-center gap-1.5 pointer-events-auto">
           <div className="bg-[#1e130c]/88 border border-[#d6a95e]/35 rounded-xl px-2.5 py-1.5 flex items-center gap-2 text-[11px] font-mono font-bold tabular-nums text-[#fef7e6]">
-            {isOnline && roomCode && (
-              <span className="text-[#d6a95e] pr-1 border-r border-white/15">{roomCode}</span>
-            )}
             <span className="flex items-center gap-1" title="Sisa keping putih">
               <span className="w-2.5 h-2.5 rounded-full bg-[#fff7e0] border border-[#bfa372]" />
               {snapshot.whiteLeft}
@@ -120,13 +103,25 @@ export function PlayingHud({
               player={p}
               isActive={snapshot.currentTurnId === p.id}
               mode={snapshot.mode}
-              isMe={isOnline && p.id === mySlotId}
-              rotated={!isOnline && (snapshot.playerCount === 2 || snapshot.playerCount === 4)}
+              rotated={snapshot.playerCount === 2 || snapshot.playerCount === 4}
             />
           ))}
         </div>
 
         <div className="flex items-center gap-1.5 pointer-events-auto">
+          <button
+            type="button"
+            onClick={onToggleMusic}
+            aria-label={snapshot.musicMuted ? 'Nyalakan musik' : 'Matikan musik'}
+            title={snapshot.musicMuted ? 'Musik mati' : 'Musik aktif'}
+            className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors ${
+              snapshot.musicMuted || snapshot.muted
+                ? 'bg-[#1e130c]/65 border-[#d6a95e]/25 text-[#fef7e6]/45 hover:bg-[#3a2216]'
+                : 'bg-[#1e130c]/88 border-[#d6a95e]/55 text-[#fde68a] hover:bg-[#3a2216]'
+            }`}
+          >
+            <Music className="w-4 h-4" />
+          </button>
           <button
             type="button"
             onClick={onToggleMute}
@@ -138,10 +133,10 @@ export function PlayingHud({
           <button
             type="button"
             onClick={onPause}
-            aria-label={isOnline ? 'Menu room' : 'Jeda permainan'}
+            aria-label="Jeda permainan"
             className="w-9 h-9 rounded-full bg-[#1e130c]/88 border border-[#d6a95e]/40 text-[#fef7e6] flex items-center justify-center hover:bg-[#3a2216] transition-colors"
           >
-            {isOnline ? <LogOut className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+            <Pause className="w-4 h-4" />
           </button>
         </div>
       </div>
@@ -157,7 +152,6 @@ export function PlayingHud({
                 player={p}
                 isActive={snapshot.currentTurnId === p.id}
                 mode={snapshot.mode}
-                isMe={isOnline && p.id === mySlotId}
               />
             ))}
           <div />
@@ -169,7 +163,6 @@ export function PlayingHud({
                 player={p}
                 isActive={snapshot.currentTurnId === p.id}
                 mode={snapshot.mode}
-                isMe={isOnline && p.id === mySlotId}
               />
             ))}
         </div>
@@ -212,30 +205,25 @@ export function PlayingHud({
                   player={p}
                   isActive={snapshot.currentTurnId === p.id}
                   mode={snapshot.mode}
-                  isMe={isOnline && p.id === mySlotId}
                 />
               ))}
             </div>
             <div className="text-right min-w-0">
               <div className="text-[11px] font-bold text-[#fef7e6] leading-tight truncate">
                 {current
-                  ? isMyTurn
-                    ? 'Giliran Anda!'
-                    : current.isBot
-                      ? `Giliran ${currentLabel} (Bot)...`
-                      : `Giliran ${currentLabel}`
+                  ? current.isBot
+                    ? `Giliran ${current.label} (Bot)...`
+                    : `Giliran ${current.label}`
                   : ''}
               </div>
               <div className="text-[10px] text-[#d6a95e] leading-tight">
                 {snapshot.strikerOverlapping
                   ? 'Geser gaco, posisi bertumpuk'
-                  : isMyTurn
+                  : isHumanTurn
                     ? 'Tahan klik di papan · atau Space untuk tembak'
                     : snapshot.turnPhase === 'moving'
                       ? 'Menunggu keping berhenti'
-                      : isOnline
-                        ? `Menunggu ${currentLabel}...`
-                        : 'Bot sedang membidik'}
+                      : 'Bot sedang membidik'}
               </div>
             </div>
           </div>
@@ -250,7 +238,7 @@ export function PlayingHud({
               max={1}
               step={0.01}
               value={snapshot.strikerPos}
-              disabled={!isMyTurn}
+              disabled={!isHumanTurn}
               onChange={(e) => onSliderChange(Number(e.target.value))}
               aria-label="Geser posisi gaco"
               className="flex-1 h-7 accent-[#f59e0b] cursor-pointer disabled:opacity-35 disabled:cursor-default"
@@ -264,32 +252,50 @@ export function PlayingHud({
 
 interface PauseModalProps {
   muted: boolean;
+  musicMuted: boolean;
   onResume: () => void;
   onRematch: () => void;
   onHome: () => void;
   onToggleMute: () => void;
+  onToggleMusic: () => void;
 }
 
 export function PauseModal({
   muted,
+  musicMuted,
   onResume,
   onRematch,
   onHome,
   onToggleMute,
+  onToggleMusic,
 }: PauseModalProps) {
   return (
     <div className="fixed inset-0 z-40 bg-black/68 flex items-center justify-center p-4">
       <div className="w-full max-w-xs rounded-2xl bg-[#1e130c] border border-[#d6a95e]/45 p-5 text-[#fef7e6] shadow-2xl animate-modal-pop space-y-3">
         <div className="flex items-center justify-between mb-1">
           <h2 className="font-display text-xl font-bold">Jeda</h2>
-          <button
-            type="button"
-            onClick={onToggleMute}
-            aria-label={muted ? 'Nyalakan suara' : 'Matikan suara'}
-            className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
-          >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleMusic}
+              aria-label={musicMuted ? 'Nyalakan musik' : 'Matikan musik'}
+              className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors ${
+                musicMuted || muted
+                  ? 'bg-white/5 text-[#fef7e6]/40 hover:bg-white/15'
+                  : 'bg-white/10 text-[#fde68a] hover:bg-white/20'
+              }`}
+            >
+              <Music className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onToggleMute}
+              aria-label={muted ? 'Nyalakan suara' : 'Matikan suara'}
+              className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+          </div>
         </div>
 
         <button
@@ -325,21 +331,11 @@ export function PauseModal({
 
 interface VictoryModalProps {
   snapshot: HudSnapshot;
-  isOnline?: boolean;
-  isHost?: boolean;
   onRematch: () => void;
-  onBackLobby?: () => void;
   onHome: () => void;
 }
 
-export function VictoryModal({
-  snapshot,
-  isOnline = false,
-  isHost = true,
-  onRematch,
-  onBackLobby,
-  onHome,
-}: VictoryModalProps) {
+export function VictoryModal({ snapshot, onRematch, onHome }: VictoryModalProps) {
   const sorted = [...snapshot.players].sort((a, b) => b.score - a.score);
   const firstWinner = snapshot.players.find((p) => snapshot.winnerIds.includes(p.id));
   const titleText =
@@ -349,7 +345,7 @@ export function VictoryModal({
         : 'Tim Hitam Menang!'
       : snapshot.winnerIds.length > 1
         ? 'Seri! Juara Bersama'
-        : `${firstWinner?.name || firstWinner?.label || 'P1'} Menang!`;
+        : `${firstWinner?.label || 'P1'} Menang!`;
 
   return (
     <div className="fixed inset-0 z-40 bg-black/74 flex items-center justify-center p-4">
@@ -383,7 +379,7 @@ export function VictoryModal({
                   />
                   <div className="min-w-0">
                     <div className="font-bold truncate">
-                      {p.name || p.label} {p.isBot && !p.name ? '· Bot' : ''}
+                      {p.label} {p.isBot ? '· Bot' : ''}
                     </div>
                     <div className="text-[11px] text-[#fef7e6]/60 tabular-nums">
                       {p.coinsPocketed} keping{p.queenPocketed ? ' · Raja' : ''}
@@ -399,40 +395,24 @@ export function VictoryModal({
           })}
         </div>
 
-        {isOnline && !isHost ? (
-          <div className="flex items-center gap-2 pt-1">
-            <button
-              type="button"
-              onClick={onHome}
-              className="h-12 px-4 rounded-xl bg-white/10 hover:bg-white/15 font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
-            >
-              <LogOut className="w-4 h-4" />
-              <span>Keluar</span>
-            </button>
-            <div className="flex-1 h-12 rounded-xl bg-white/8 border border-white/15 flex items-center justify-center text-xs font-medium text-[#fef7e6]/75">
-              Menunggu Room Master...
-            </div>
-          </div>
-        ) : (
-          <div className="flex items-center gap-2 pt-1">
-            <button
-              type="button"
-              onClick={isOnline && onBackLobby ? onBackLobby : onHome}
-              className="h-12 px-4 rounded-xl bg-white/10 hover:bg-white/15 font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
-            >
-              <Home className="w-4 h-4" />
-              <span>{isOnline ? 'Lobby' : 'Menu'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onRematch}
-              className="flex-1 h-12 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] font-display text-base font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
-            >
-              <RotateCcw className="w-4 h-4" />
-              <span>Main Lagi</span>
-            </button>
-          </div>
-        )}
+        <div className="flex items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onHome}
+            className="h-12 px-4 rounded-xl bg-white/10 hover:bg-white/15 font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+          >
+            <Home className="w-4 h-4" />
+            <span>Menu</span>
+          </button>
+          <button
+            type="button"
+            onClick={onRematch}
+            className="flex-1 h-12 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] font-display text-base font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+          >
+            <RotateCcw className="w-4 h-4" />
+            <span>Main Lagi</span>
+          </button>
+        </div>
       </div>
     </div>
   );

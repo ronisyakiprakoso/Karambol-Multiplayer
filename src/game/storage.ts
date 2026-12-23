@@ -6,6 +6,7 @@ export interface CarromPrefs {
   difficulty: BotDifficulty;
   mode: CarromMode;
   muted: boolean;
+  musicMuted: boolean;
 }
 
 export interface CarromStats {
@@ -23,6 +24,7 @@ const DEFAULT_PREFS: CarromPrefs = {
   difficulty: 'medium',
   mode: 'points',
   muted: false,
+  musicMuted: false,
 };
 
 const DEFAULT_STATS: CarromStats = {
@@ -51,6 +53,7 @@ export function loadPrefs(): CarromPrefs {
           : 'medium',
       mode: p.mode === 'classic' || p.mode === 'points' ? p.mode : 'points',
       muted: Boolean(p.muted),
+      musicMuted: Boolean(p.musicMuted),
     };
   } catch {
     return { ...DEFAULT_PREFS, botFlags: [...DEFAULT_PREFS.botFlags] };

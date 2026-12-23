@@ -23,8 +23,6 @@ export interface PlayerSlotConfig {
 export interface PlayerSnapshot {
   id: number;
   label: string;
-  name?: string;
-  isHost?: boolean;
   seat: SeatSide;
   color: string;
   darkColor: string;
@@ -57,6 +55,7 @@ export interface HudSnapshot {
   winnerIds: number[];
   winningTeam: 'white' | 'black' | null;
   muted: boolean;
+  musicMuted: boolean;
   turnNumber: number;
 }
 

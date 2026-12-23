@@ -1,6 +1,5 @@
 import { soundEngine } from './audio';
 import { recordCarromMatch } from './storage';
-import type { NetGameEvent, NetGameFrame } from './netTypes';
 import {
   BASE_PLAYER_SLOTS,
   COIN_POINTS,
@@ -171,15 +170,6 @@ export class CarromEngine {
   private popups: FloatPopup[] = [];
   private clock = 0;
 
-  // Online Room Multiplayer
-  private networkMode = false;
-  private mySlotId: number | null = null;
-  private lastAimSendMs = 0;
-  private netCallbacks: {
-    onAim?: (strikerPos: number, aimAngle: number, pullPower: number, showAimPreview: boolean) => void;
-    onFire?: (angle: number, power: number) => void;
-  } = {};
-
   constructor(canvas: HTMLCanvasElement, onSnapshot: (snap: HudSnapshot) => void) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d');
@@ -253,6 +243,7 @@ export class CarromEngine {
   }
 
   public destroy(): void {
+    soundEngine.stopMusicLoop();
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -307,6 +298,17 @@ export class CarromEngine {
     return m;
   }
 
+  public setMusicMuted(muted: boolean): void {
+    soundEngine.setMusicMuted(muted);
+    this.emitSnapshot();
+  }
+
+  public toggleMusic(): boolean {
+    const m = soundEngine.toggleMusic();
+    this.emitSnapshot();
+    return m;
+  }
+
   public startMatch(
     playerCount: number,
     botFlags: boolean[],
@@ -339,6 +341,7 @@ export class CarromEngine {
     });
 
     this.screen = 'PLAYING';
+    soundEngine.setMusicDuck(false);
     this.beginTurn();
     this.emitSnapshot();
   }
@@ -351,6 +354,7 @@ export class CarromEngine {
     if (this.screen === 'PLAYING') {
       this.screen = 'PAUSED';
       this.cancelDrag();
+      soundEngine.setMusicDuck(true);
       soundEngine.playUiTap();
       this.emitSnapshot();
     }
@@ -360,12 +364,14 @@ export class CarromEngine {
     if (this.screen === 'PAUSED') {
       this.screen = 'PLAYING';
       this.lastTime = performance.now();
+      soundEngine.setMusicDuck(false);
       soundEngine.playUiTap();
       this.emitSnapshot();
     }
   }
 
   public returnToTitle(): void {
+    soundEngine.setMusicDuck(false);
     soundEngine.playUiTap();
     this.cancelDrag();
     this.screen = 'TITLE_MENU';
@@ -374,156 +380,11 @@ export class CarromEngine {
     this.emitSnapshot();
   }
 
-  public setNetworkCallbacks(cb: {
-    onAim?: (strikerPos: number, aimAngle: number, pullPower: number, showAimPreview: boolean) => void;
-    onFire?: (angle: number, power: number) => void;
-  }): void {
-    this.netCallbacks = cb;
-  }
-
-  public setOnlineMode(enabled: boolean, mySlotId: number | null): void {
-    this.networkMode = enabled;
-    this.mySlotId = mySlotId;
-    if (!enabled) {
-      this.cancelDrag();
-    }
-  }
-
   private canLocalAct(): boolean {
     if (this.screen !== 'PLAYING' || this.turnPhase !== 'aiming') return false;
     const current = this.getCurrentPlayer();
     if (!current || current.isBot) return false;
-    if (this.networkMode && this.mySlotId !== current.id) return false;
     return true;
-  }
-
-  private emitThrottledAim(force = false): void {
-    if (!this.networkMode || !this.canLocalAct()) return;
-    const now = performance.now();
-    if (!force && now - this.lastAimSendMs < 48) return;
-    this.lastAimSendMs = now;
-    this.netCallbacks.onAim?.(this.strikerPos, this.aimAngle, this.pullPower, this.showAimPreview);
-  }
-
-  public applyRemoteAim(
-    slotId: number,
-    strikerPos: number,
-    aimAngle: number,
-    pullPower: number,
-    showAimPreview: boolean,
-    strikerOverlapping: boolean
-  ): void {
-    if (!this.networkMode) return;
-    const current = this.getCurrentPlayer();
-    if (!current || current.id !== slotId) return;
-    this.strikerPos = strikerPos;
-    this.aimAngle = aimAngle;
-    this.pullPower = pullPower;
-    this.showAimPreview = showAimPreview;
-    this.strikerOverlapping = strikerOverlapping;
-    this.placeStrikerOnBaseline();
-    this.emitSnapshot();
-  }
-
-  public applyNetworkFrame(frame: NetGameFrame): void {
-    this.mode = frame.mode;
-    this.playerCount = frame.playerCount;
-    this.difficulty = frame.difficulty;
-    this.turnPhase = frame.turnPhase;
-    this.turnNumber = frame.turnNumber;
-    this.queenHolderId = frame.queenHolderId;
-    this.lastEvent = frame.lastEvent;
-    this.lastEventTone = frame.lastEventTone;
-    this.winnerIds = frame.winnerIds;
-    this.winningTeam = frame.winningTeam;
-    this.turnOrder = frame.players.map((p) => p.slotId);
-    const turnIdx = this.turnOrder.indexOf(frame.currentTurnId);
-    this.turnCursor = turnIdx >= 0 ? turnIdx : 0;
-
-    this.players = frame.players.map((p) => ({
-      id: p.slotId,
-      label: p.label,
-      name: p.name,
-      isHost: p.isHost,
-      seat: p.seat,
-      color: p.color,
-      darkColor: p.darkColor,
-      isBot: p.isBot,
-      score: p.score,
-      coinsPocketed: p.coinsPocketed,
-      queenPocketed: p.queenPocketed,
-      fouls: p.fouls,
-      assignedColor: p.assignedColor,
-      teamIndex: p.teamIndex,
-    }));
-
-    // Don't overwrite local player's active aim angle/power while aiming
-    const isMyAim = this.networkMode && frame.turnPhase === 'aiming' && frame.currentTurnId === this.mySlotId;
-    if (!isMyAim) {
-      this.strikerPos = frame.strikerPos;
-      this.aimAngle = frame.aimAngle;
-      this.pullPower = frame.pullPower;
-      this.showAimPreview = frame.showAimPreview;
-    }
-    this.strikerOverlapping = frame.strikerOverlapping;
-
-    this.coins = frame.coins.map((c) => ({
-      ...c,
-      radius: COIN_RADIUS,
-      mass: 1,
-    }));
-    this.striker = {
-      ...frame.striker,
-      radius: STRIKER_RADIUS,
-      mass: 1.72,
-    };
-
-    if (frame.status === 'GAME_OVER') {
-      this.screen = 'GAME_OVER';
-    } else if (frame.status === 'PLAYING') {
-      this.screen = 'PLAYING';
-    }
-
-    // Play audio & visual particles for authoritative server events
-    this.playNetworkEvents(frame.events);
-    this.emitSnapshot();
-  }
-
-  private playNetworkEvents(events: NetGameEvent[]): void {
-    for (const ev of events) {
-      if (ev.type === 'wood_hit') {
-        soundEngine.playWoodHit(ev.intensity ?? 0.5, Boolean(ev.isStriker));
-        if ((ev.intensity ?? 0) > 0.52) {
-          this.shakeIntensity = Math.max(this.shakeIntensity, (ev.intensity ?? 0) * 4);
-        }
-      } else if (ev.type === 'rail_hit') {
-        soundEngine.playRailHit(ev.intensity ?? 0.5);
-      } else if (ev.type === 'flick') {
-        soundEngine.playFlick(ev.intensity ?? 0.5);
-      } else if (ev.type === 'pocket') {
-        soundEngine.playPocket(Boolean(ev.isQueen));
-        if (ev.x !== undefined && ev.y !== undefined) {
-          this.spawnParticles(
-            ev.x,
-            ev.y,
-            ev.isQueen ? '#ef4444' : '#fef3c7',
-            ev.isQueen ? 18 : 10,
-            0.9,
-            0.022,
-            0.5
-          );
-          if (ev.text) this.spawnPopup(ev.x, ev.y, ev.text, ev.color ?? '#fef7e6');
-        }
-      } else if (ev.type === 'foul') {
-        soundEngine.playFoul();
-        this.shakeIntensity = 7;
-        if (ev.x !== undefined && ev.y !== undefined && ev.text) {
-          this.spawnPopup(ev.x, ev.y, ev.text, ev.color ?? '#fca5a5');
-        }
-      } else if (ev.type === 'win') {
-        soundEngine.playWin();
-      }
-    }
   }
 
   /** External baseline slider control (-1..1) */
@@ -531,7 +392,6 @@ export class CarromEngine {
     if (!this.canLocalAct()) return;
     this.strikerPos = Math.max(-1, Math.min(1, normPos));
     this.placeStrikerOnBaseline();
-    this.emitThrottledAim(true);
     this.emitSnapshot();
   }
 
@@ -562,7 +422,6 @@ export class CarromEngine {
       this.dragPointerId = pointerId;
       this.pullPower = 0;
       this.showAimPreview = true;
-      this.emitThrottledAim(true);
       this.emitSnapshot();
       return;
     }
@@ -578,7 +437,6 @@ export class CarromEngine {
       const coord = seat === 'bottom' || seat === 'top' ? bx : by;
       this.strikerPos = Math.max(-1, Math.min(1, coord / BASELINE_HALF));
       this.placeStrikerOnBaseline();
-      this.emitThrottledAim(true);
       this.emitSnapshot();
       return;
     }
@@ -593,7 +451,6 @@ export class CarromEngine {
       this.aimAngle = Math.atan2(by - this.striker.y, bx - this.striker.x);
       this.pullPower = pointerType === 'mouse' ? 0.12 : 0.15;
       this.showAimPreview = true;
-      this.emitThrottledAim(true);
       this.emitSnapshot();
     }
   }
@@ -609,7 +466,6 @@ export class CarromEngine {
       if (dist > 0.06 && Math.abs(bx) <= BOARD_HALF + 0.2 && Math.abs(by) <= BOARD_HALF + 0.2) {
         this.aimAngle = Math.atan2(by - this.striker.y, bx - this.striker.x);
         this.showAimPreview = true;
-        this.emitThrottledAim(false);
       }
       return;
     }
@@ -620,7 +476,6 @@ export class CarromEngine {
       const dist = Math.hypot(bx - this.striker.x, by - this.striker.y);
       if (dist > 0.05) {
         this.aimAngle = Math.atan2(by - this.striker.y, bx - this.striker.x);
-        this.emitThrottledAim(false);
       }
       return;
     }
@@ -636,7 +491,6 @@ export class CarromEngine {
       this.aimAngle = Math.atan2(pullY, pullX);
       this.pullPower = Math.min(1, (pullDist - MIN_PULL_DIST) / (MAX_PULL_DIST - MIN_PULL_DIST));
     }
-    this.emitThrottledAim(false);
   }
 
   public handlePointerUp(pointerId: number): void {
@@ -858,14 +712,6 @@ export class CarromEngine {
   }
 
   private fireStriker(angle: number, power: number): void {
-    if (this.networkMode) {
-      this.pullPower = 0;
-      this.isDraggingAim = false;
-      this.isChargingDirect = false;
-      this.isChargingKey = false;
-      this.netCallbacks.onFire?.(angle, power);
-      return;
-    }
     const speed = (0.32 + power * 0.68) * MAX_POWER_SPEED;
     this.striker.vx = Math.cos(angle) * speed;
     this.striker.vy = Math.sin(angle) * speed;
@@ -1290,7 +1136,7 @@ export class CarromEngine {
     if (this.screen !== 'PLAYING') return;
 
     if (this.turnPhase === 'bot_thinking') {
-      if (!this.networkMode) this.updateBot(dt);
+      this.updateBot(dt);
       return;
     }
 
@@ -1299,13 +1145,11 @@ export class CarromEngine {
         // Smooth keyboard striker sliding
         const moveLeft = this.heldKeys['ArrowLeft'] || this.heldKeys['KeyA'];
         const moveRight = this.heldKeys['ArrowRight'] || this.heldKeys['KeyD'];
-        let dirty = false;
         if (moveLeft || moveRight) {
           const dir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
           this.strikerPos = Math.max(-1, Math.min(1, this.strikerPos + dir * dt * 1.15));
           this.placeStrikerOnBaseline();
           this.showAimPreview = true;
-          dirty = true;
         }
         // Smooth keyboard aim rotation
         const rotL = this.heldKeys['ArrowUp'] || this.heldKeys['KeyW'];
@@ -1314,7 +1158,6 @@ export class CarromEngine {
           const dir = (rotR ? 1 : 0) - (rotL ? 1 : 0);
           this.aimAngle += dir * dt * 1.85;
           this.showAimPreview = true;
-          dirty = true;
         }
         // Ping-pong power charging when holding mouse direct-aim or Space key
         if (this.isChargingDirect || this.isChargingKey) {
@@ -1326,27 +1169,12 @@ export class CarromEngine {
             this.pullPower = 0.1;
             this.chargeDir = 1;
           }
-          dirty = true;
         }
-        if (dirty) this.emitThrottledAim(false);
       }
       return;
     }
 
     if (this.turnPhase === 'moving' || this.turnPhase === 'settling') {
-      if (this.networkMode) {
-        // Smoothly extrapolate between 25Hz server authoritative frames
-        for (const c of this.coins) {
-          if (c.pocketed || c.sinking) continue;
-          c.x += c.vx * dt;
-          c.y += c.vy * dt;
-        }
-        if (!this.striker.pocketed && !this.striker.sinking) {
-          this.striker.x += this.striker.vx * dt;
-          this.striker.y += this.striker.vy * dt;
-        }
-        return;
-      }
       this.stepPhysics(dt);
       this.updateSinkingCoins(dt);
 
@@ -1657,6 +1485,7 @@ export class CarromEngine {
       winnerIds: this.winnerIds,
       winningTeam: this.winningTeam,
       muted: soundEngine.isMuted(),
+      musicMuted: soundEngine.isMusicMuted(),
       turnNumber: this.turnNumber,
     });
   }
