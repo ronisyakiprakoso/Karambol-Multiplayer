@@ -65,6 +65,8 @@ export default function App() {
   const [mySlotId, setMySlotId] = useState<number | null>(null);
   const [netConnected, setNetConnected] = useState(false);
   const [netError, setNetError] = useState<string | null>(null);
+  const [netBusy, setNetBusy] = useState<'create' | 'join' | null>(null);
+  const prevRoomStatusRef = useRef<RoomLobbyState['status'] | null>(null);
 
   const isOnline = room !== null;
   const isHost = Boolean(room && mySlotId === room.hostSlotId);
@@ -141,8 +143,10 @@ export default function App() {
         engineRef.current?.setOnlineMode(true, info.slotId);
       },
       onRoomState: (msg) => {
+        const prevStatus = prevRoomStatusRef.current;
+        prevRoomStatusRef.current = msg.room.status;
         setRoom(msg.room);
-        if (msg.room.status === 'LOBBY') {
+        if (msg.room.status === 'LOBBY' && prevStatus !== null && prevStatus !== 'LOBBY') {
           engineRef.current?.returnToTitle();
         }
       },
@@ -163,8 +167,10 @@ export default function App() {
         setNetError(message);
       },
       onLeftRoom: () => {
+        prevRoomStatusRef.current = null;
         setRoom(null);
         setMySlotId(null);
+        setNetBusy(null);
         engineRef.current?.setOnlineMode(false, null);
         engineRef.current?.returnToTitle();
       },
@@ -206,32 +212,44 @@ export default function App() {
   }, [playerCount, botFlags, difficulty, mode]);
 
   const handleCreateRoom = useCallback(
-    (name: string) => {
+    async (name: string) => {
+      if (!netRef.current || netBusy) return;
       setNetError(null);
-      netRef.current?.send({
-        type: 'create_room',
-        name,
-        playerCount,
-        mode: playerCount === 3 ? 'points' : mode,
-        difficulty,
-      });
+      setNetBusy('create');
+      try {
+        await netRef.current.createRoom({
+          name,
+          playerCount,
+          mode: playerCount === 3 ? 'points' : mode,
+          difficulty,
+        });
+      } finally {
+        setNetBusy(null);
+      }
     },
-    [playerCount, mode, difficulty]
+    [playerCount, mode, difficulty, netBusy]
   );
 
-  const handleJoinRoom = useCallback((code: string, name: string) => {
-    setNetError(null);
-    netRef.current?.send({
-      type: 'join_room',
-      code,
-      name,
-    });
-  }, []);
+  const handleJoinRoom = useCallback(
+    async (code: string, name: string) => {
+      if (!netRef.current || netBusy) return;
+      setNetError(null);
+      setNetBusy('join');
+      try {
+        await netRef.current.joinRoom(code, name);
+      } finally {
+        setNetBusy(null);
+      }
+    },
+    [netBusy]
+  );
 
   const handleLeaveRoom = useCallback(() => {
     netRef.current?.send({ type: 'leave_room' });
+    prevRoomStatusRef.current = null;
     setRoom(null);
     setMySlotId(null);
+    setNetBusy(null);
     engineRef.current?.setOnlineMode(false, null);
     engineRef.current?.returnToTitle();
   }, []);
@@ -379,6 +397,7 @@ export default function App() {
           initialTab={INVITE_CODE ? 'online' : 'local'}
           initialRoomCode={INVITE_CODE}
           netError={netError}
+          netBusy={netBusy}
           onClearNetError={() => setNetError(null)}
           onChangePlayerCount={handleChangePlayerCount}
           onToggleBot={handleToggleBot}
@@ -392,10 +411,10 @@ export default function App() {
       )}
 
       {/* Real-time Room Lobby */}
-      {isInLobby && room && mySlotId !== null && (
+      {isInLobby && room && (
         <RoomLobby
           room={room}
-          mySlotId={mySlotId}
+          mySlotId={mySlotId ?? room.hostSlotId}
           connected={netConnected}
           onUpdateSettings={(patch) =>
             netRef.current?.send({ type: 'update_settings', ...patch })

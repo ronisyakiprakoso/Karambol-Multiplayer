@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Bot, DoorOpen, HelpCircle, Play, Plus, User, Users, Volume2, VolumeX, Wifi, X } from 'lucide-react';
+import { Bot, DoorOpen, HelpCircle, Loader2, Play, Plus, User, Users, Volume2, VolumeX, Wifi, X } from 'lucide-react';
 import {
   BASE_PLAYER_SLOTS,
   BOT_DIFFICULTY_LABELS,
@@ -19,6 +19,7 @@ interface TitleScreenProps {
   initialTab?: 'local' | 'online';
   initialRoomCode?: string;
   netError?: string | null;
+  netBusy?: 'create' | 'join' | null;
   onClearNetError?: () => void;
   onChangePlayerCount: (count: number) => void;
   onToggleBot: (playerId: number) => void;
@@ -84,6 +85,7 @@ export function TitleScreen({
   initialTab = 'local',
   initialRoomCode = '',
   netError,
+  netBusy = null,
   onClearNetError,
   onChangePlayerCount,
   onToggleBot,
@@ -364,11 +366,21 @@ export function TitleScreen({
 
             <button
               type="button"
+              disabled={netBusy !== null}
               onClick={() => onCreateRoom(saveAndTrimName())}
-              className="w-full h-11 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] active:scale-[0.98] text-[#fef7e6] font-display text-sm font-bold flex items-center justify-center gap-2 transition-all whitespace-nowrap"
+              className="w-full h-11 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] disabled:opacity-65 disabled:cursor-wait active:scale-[0.98] text-[#fef7e6] font-display text-sm font-bold flex items-center justify-center gap-2 transition-all whitespace-nowrap"
             >
-              <Plus className="w-4 h-4" />
-              <span>Buat Room (Jadi Room Master)</span>
+              {netBusy === 'create' ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Membuat room...</span>
+                </>
+              ) : (
+                <>
+                  <Plus className="w-4 h-4" />
+                  <span>Buat Room</span>
+                </>
+              )}
             </button>
 
             <div className="flex items-center gap-2 text-[11px] text-[#fef7e6]/45">
@@ -386,18 +398,32 @@ export function TitleScreen({
                   setRoomCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''));
                   onClearNetError?.();
                 }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && roomCode.length >= 4 && netBusy === null) {
+                    onJoinRoom(roomCode, saveAndTrimName());
+                  }
+                }}
                 placeholder="KODE"
                 aria-label="Kode room"
                 className="flex-1 h-11 rounded-xl bg-black/40 border border-white/15 px-3 font-mono text-sm font-bold tracking-[0.16em] text-center text-[#fef7e6] placeholder:text-[#fef7e6]/35 placeholder:tracking-normal focus:outline-none focus:border-[#10b981]"
               />
               <button
                 type="button"
-                disabled={roomCode.length < 4}
+                disabled={roomCode.length < 4 || netBusy !== null}
                 onClick={() => onJoinRoom(roomCode, saveAndTrimName())}
                 className="h-11 px-4 rounded-xl bg-[#10b981] hover:bg-[#059669] disabled:opacity-40 disabled:cursor-not-allowed text-[#022c22] font-display text-sm font-bold flex items-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <DoorOpen className="w-4 h-4" />
-                <span>Gabung</span>
+                {netBusy === 'join' ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Masuk...</span>
+                  </>
+                ) : (
+                  <>
+                    <DoorOpen className="w-4 h-4" />
+                    <span>Gabung</span>
+                  </>
+                )}
               </button>
             </div>
 

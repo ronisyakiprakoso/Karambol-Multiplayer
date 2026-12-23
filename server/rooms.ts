@@ -114,11 +114,12 @@ interface RoomInstance {
 
 interface ClientConn {
   id: string;
-  ws: WebSocket;
+  ws: WebSocket | null;
   roomCode: string | null;
   slotId: number | null;
   msgCount: number;
   windowStart: number;
+  lastSeenAt: number;
 }
 
 function sanitizeName(raw: unknown): string {
@@ -259,10 +260,12 @@ export class CarromRoomManager {
       slotId: null,
       msgCount: 0,
       windowStart: Date.now(),
+      lastSeenAt: Date.now(),
     };
     this.clients.set(clientId, conn);
 
     ws.on('message', (data) => {
+      conn.lastSeenAt = Date.now();
       this.handleRawMessage(conn, data.toString('utf8'));
     });
     ws.on('close', () => {
@@ -275,8 +278,251 @@ export class CarromRoomManager {
     return clientId;
   }
 
-  private send(ws: WebSocket, msg: ServerToClientMsg): void {
-    if (ws.readyState === 1 /* WebSocket.OPEN */) {
+  private getOrCreateHttpConn(slot: ServerSlot): ClientConn {
+    if (slot.clientId) {
+      const existing = this.clients.get(slot.clientId);
+      if (existing) {
+        existing.lastSeenAt = Date.now();
+        return existing;
+      }
+    }
+    const clientId = crypto.randomBytes(10).toString('hex');
+    const conn: ClientConn = {
+      id: clientId,
+      ws: null,
+      roomCode: null,
+      slotId: slot.slotId,
+      msgCount: 0,
+      windowStart: Date.now(),
+      lastSeenAt: Date.now(),
+    };
+    this.clients.set(clientId, conn);
+    slot.clientId = clientId;
+    slot.connected = true;
+    return conn;
+  }
+
+  private findRoomAndSlotByToken(codeRaw: unknown, tokenRaw: unknown): { room: RoomInstance; slot: ServerSlot } | null {
+    const code = sanitizeRoomCode(codeRaw);
+    if (!code || typeof tokenRaw !== 'string' || tokenRaw.length < 16) return null;
+    const room = this.rooms.get(code);
+    if (!room) return null;
+    const slot = room.slots.find((s) => s && !s.isBot && s.token === tokenRaw);
+    if (!slot) return null;
+    return { room, slot };
+  }
+
+  public createRoomHttp(input: {
+    name?: unknown;
+    playerCount?: unknown;
+    mode?: unknown;
+    difficulty?: unknown;
+  }):
+    | {
+        ok: true;
+        clientId: string;
+        roomCode: string;
+        slotId: number;
+        token: string;
+        isHost: boolean;
+        room: RoomLobbyState;
+      }
+    | { ok: false; status: number; message: string } {
+    if (this.rooms.size >= MAX_ROOMS) {
+      return { ok: false, status: 503, message: 'Server sedang penuh. Coba lagi sebentar.' };
+    }
+    const clientId = crypto.randomBytes(10).toString('hex');
+    const conn: ClientConn = {
+      id: clientId,
+      ws: null,
+      roomCode: null,
+      slotId: null,
+      msgCount: 0,
+      windowStart: Date.now(),
+      lastSeenAt: Date.now(),
+    };
+    this.clients.set(clientId, conn);
+
+    const playerCount =
+      typeof input.playerCount === 'number' && input.playerCount >= 2 && input.playerCount <= 4
+        ? Math.floor(input.playerCount)
+        : 2;
+    const mode: CarromMode = input.mode === 'classic' && playerCount !== 3 ? 'classic' : 'points';
+    const difficulty: BotDifficulty =
+      input.difficulty === 'easy' || input.difficulty === 'hard' ? input.difficulty : 'medium';
+
+    const room = this.createRoomInternal(conn, {
+      name: sanitizeName(input.name),
+      playerCount,
+      mode,
+      difficulty,
+    });
+    const hostSlot = room.slots[0]!;
+    return {
+      ok: true,
+      clientId: conn.id,
+      roomCode: room.code,
+      slotId: 0,
+      token: hostSlot.token!,
+      isHost: true,
+      room: this.buildLobbyState(room),
+    };
+  }
+
+  public joinRoomHttp(input: {
+    code?: unknown;
+    name?: unknown;
+    reconnectToken?: unknown;
+  }):
+    | {
+        ok: true;
+        clientId: string;
+        roomCode: string;
+        slotId: number;
+        token: string;
+        isHost: boolean;
+        room: RoomLobbyState;
+        frame: NetGameFrame | null;
+      }
+    | { ok: false; status: number; message: string } {
+    const code = sanitizeRoomCode(input.code);
+    const room = this.rooms.get(code);
+    if (!room) {
+      return { ok: false, status: 404, message: `Room ${code || '(kosong)'} tidak ditemukan.` };
+    }
+    room.lastActivityAt = Date.now();
+    const safeName = sanitizeName(input.name);
+
+    if (typeof input.reconnectToken === 'string' && input.reconnectToken.length >= 16) {
+      const existing = room.slots.find((s) => s && s.token === input.reconnectToken && !s.isBot);
+      if (existing) {
+        const conn = this.getOrCreateHttpConn(existing);
+        conn.roomCode = code;
+        conn.slotId = existing.slotId;
+        existing.connected = true;
+        existing.name = safeName;
+        const roomState = this.buildLobbyState(room);
+        this.broadcastToRoom(room, { type: 'room_state', room: roomState });
+        return {
+          ok: true,
+          clientId: conn.id,
+          roomCode: code,
+          slotId: existing.slotId,
+          token: existing.token!,
+          isHost: existing.slotId === room.hostSlotId,
+          room: roomState,
+          frame: room.status !== 'LOBBY' ? this.buildGameFrame(room, false) : null,
+        };
+      }
+    }
+
+    if (room.status !== 'LOBBY') {
+      return { ok: false, status: 409, message: 'Permainan di room ini sudah dimulai.' };
+    }
+    const emptyIdx = room.slots.findIndex((s) => s === null);
+    if (emptyIdx === -1) {
+      return { ok: false, status: 409, message: 'Room sudah penuh.' };
+    }
+
+    const clientId = crypto.randomBytes(10).toString('hex');
+    const conn: ClientConn = {
+      id: clientId,
+      ws: null,
+      roomCode: code,
+      slotId: emptyIdx,
+      msgCount: 0,
+      windowStart: Date.now(),
+      lastSeenAt: Date.now(),
+    };
+    this.clients.set(clientId, conn);
+    const token = crypto.randomBytes(16).toString('hex');
+    const newSlot = this.createSlot(room, emptyIdx, safeName, false, conn.id, token);
+    room.slots[emptyIdx] = newSlot;
+
+    const roomState = this.buildLobbyState(room);
+    this.broadcastToRoom(room, { type: 'room_state', room: roomState });
+    return {
+      ok: true,
+      clientId: conn.id,
+      roomCode: code,
+      slotId: emptyIdx,
+      token,
+      isHost: emptyIdx === room.hostSlotId,
+      room: roomState,
+      frame: null,
+    };
+  }
+
+  public getRoomStateHttp(
+    codeRaw: string,
+    tokenRaw: string
+  ):
+    | { ok: true; room: RoomLobbyState; frame: NetGameFrame | null; kicked?: false }
+    | { ok: false; status: number; message: string; kicked?: boolean } {
+    const found = this.findRoomAndSlotByToken(codeRaw, tokenRaw);
+    if (!found) {
+      return { ok: false, status: 404, message: 'Sesi room tidak ditemukan atau berakhir.', kicked: true };
+    }
+    const { room, slot } = found;
+    const conn = this.getOrCreateHttpConn(slot);
+    conn.roomCode = room.code;
+    conn.slotId = slot.slotId;
+    room.lastActivityAt = Date.now();
+    return {
+      ok: true,
+      room: this.buildLobbyState(room),
+      frame: room.status !== 'LOBBY' ? this.buildGameFrame(room, false) : null,
+    };
+  }
+
+  public handleActionHttp(
+    codeRaw: string,
+    tokenRaw: string,
+    msg: ClientToServerMsg
+  ): { ok: true; room?: RoomLobbyState; frame?: NetGameFrame | null; left?: boolean } | { ok: false; status: number; message: string } {
+    const found = this.findRoomAndSlotByToken(codeRaw, tokenRaw);
+    if (!found) {
+      return { ok: false, status: 404, message: 'Sesi room tidak ditemukan atau berakhir.' };
+    }
+    const { room, slot } = found;
+    const conn = this.getOrCreateHttpConn(slot);
+    conn.roomCode = room.code;
+    conn.slotId = slot.slotId;
+    room.lastActivityAt = Date.now();
+
+    const prevStatus = room.status;
+    if (msg.type === 'leave_room') {
+      this.handleLeaveRoom(conn);
+      return { ok: true, left: true };
+    }
+
+    if (
+      (msg.type === 'update_settings' ||
+        msg.type === 'toggle_slot_bot' ||
+        msg.type === 'kick_slot' ||
+        msg.type === 'start_game' ||
+        msg.type === 'rematch' ||
+        msg.type === 'return_lobby') &&
+      slot.slotId !== room.hostSlotId
+    ) {
+      return { ok: false, status: 403, message: 'Hanya Room Master yang dapat mengatur ini.' };
+    }
+
+    this.dispatchMessage(conn, msg);
+
+    const stillExists = this.rooms.has(room.code);
+    if (!stillExists) {
+      return { ok: true, left: true };
+    }
+    return {
+      ok: true,
+      room: this.buildLobbyState(room),
+      frame: room.status !== 'LOBBY' || prevStatus !== 'LOBBY' ? this.buildGameFrame(room, false) : null,
+    };
+  }
+
+  private send(ws: WebSocket | null, msg: ServerToClientMsg): void {
+    if (ws && ws.readyState === 1 /* WebSocket.OPEN */) {
       ws.send(JSON.stringify(msg));
     }
   }
@@ -287,7 +533,7 @@ export class CarromRoomManager {
       if (!slot || !slot.clientId || !slot.connected) continue;
       if (excludeClientId && slot.clientId === excludeClientId) continue;
       const conn = this.clients.get(slot.clientId);
-      if (conn && conn.ws.readyState === 1) {
+      if (conn && conn.ws && conn.ws.readyState === 1) {
         conn.ws.send(payload);
       }
     }
@@ -445,6 +691,10 @@ export class CarromRoomManager {
     }
     if (!msg || typeof msg.type !== 'string') return;
 
+    this.dispatchMessage(conn, msg);
+  }
+
+  private dispatchMessage(conn: ClientConn, msg: ClientToServerMsg): void {
     switch (msg.type) {
       case 'create_room':
         this.handleCreateRoom(conn, msg);
@@ -485,36 +735,22 @@ export class CarromRoomManager {
     }
   }
 
-  private handleCreateRoom(
+  private createRoomInternal(
     conn: ClientConn,
-    msg: Extract<ClientToServerMsg, { type: 'create_room' }>
-  ): void {
-    if (this.rooms.size >= MAX_ROOMS) {
-      this.send(conn.ws, { type: 'error', message: 'Server sedang penuh. Coba lagi sebentar.' });
-      return;
-    }
-    this.detachFromCurrentRoom(conn, false);
-
+    opts: { name: string; playerCount: number; mode: CarromMode; difficulty: BotDifficulty }
+  ): RoomInstance {
     const code = generateRoomCode(this.rooms);
-    const playerCount =
-      typeof msg.playerCount === 'number' && msg.playerCount >= 2 && msg.playerCount <= 4
-        ? Math.floor(msg.playerCount)
-        : 2;
-    const mode: CarromMode = msg.mode === 'classic' && playerCount !== 3 ? 'classic' : 'points';
-    const difficulty: BotDifficulty =
-      msg.difficulty === 'easy' || msg.difficulty === 'hard' ? msg.difficulty : 'medium';
-
     const room: RoomInstance = {
       code,
       status: 'LOBBY',
-      mode,
-      playerCount,
-      difficulty,
+      mode: opts.mode,
+      playerCount: opts.playerCount,
+      difficulty: opts.difficulty,
       hostSlotId: 0,
-      slots: new Array<ServerSlot | null>(playerCount).fill(null),
+      slots: new Array<ServerSlot | null>(opts.playerCount).fill(null),
       createdAt: Date.now(),
       lastActivityAt: Date.now(),
-      turnOrder: getTurnOrder(playerCount),
+      turnOrder: getTurnOrder(opts.playerCount),
       turnCursor: 0,
       turnPhase: 'aiming',
       turnNumber: 1,
@@ -542,19 +778,47 @@ export class CarromRoomManager {
     };
 
     const token = crypto.randomBytes(16).toString('hex');
-    const hostSlot = this.createSlot(room, 0, sanitizeName(msg.name), false, conn.id, token);
+    const hostSlot = this.createSlot(room, 0, opts.name, false, conn.id, token);
     room.slots[0] = hostSlot;
 
     this.rooms.set(code, room);
     conn.roomCode = code;
     conn.slotId = 0;
+    return room;
+  }
+
+  private handleCreateRoom(
+    conn: ClientConn,
+    msg: Extract<ClientToServerMsg, { type: 'create_room' }>
+  ): void {
+    if (this.rooms.size >= MAX_ROOMS) {
+      this.send(conn.ws, { type: 'error', message: 'Server sedang penuh. Coba lagi sebentar.' });
+      return;
+    }
+    this.detachFromCurrentRoom(conn, false);
+
+    const playerCount =
+      typeof msg.playerCount === 'number' && msg.playerCount >= 2 && msg.playerCount <= 4
+        ? Math.floor(msg.playerCount)
+        : 2;
+    const mode: CarromMode = msg.mode === 'classic' && playerCount !== 3 ? 'classic' : 'points';
+    const difficulty: BotDifficulty =
+      msg.difficulty === 'easy' || msg.difficulty === 'hard' ? msg.difficulty : 'medium';
+
+    const room = this.createRoomInternal(conn, {
+      name: sanitizeName(msg.name),
+      playerCount,
+      mode,
+      difficulty,
+    });
+    const hostSlot = room.slots[0]!;
 
     this.send(conn.ws, {
       type: 'welcome',
       clientId: conn.id,
-      roomCode: code,
+      roomCode: room.code,
       slotId: 0,
-      token,
+      token: hostSlot.token!,
       isHost: true,
     });
     this.broadcastToRoom(room, { type: 'room_state', room: this.buildLobbyState(room) });
@@ -579,6 +843,12 @@ export class CarromRoomManager {
       const existing = room.slots.find((s) => s && s.token === msg.reconnectToken && !s.isBot);
       if (existing) {
         this.detachFromCurrentRoom(conn, false);
+        if (existing.clientId && existing.clientId !== conn.id) {
+          const prevConn = this.clients.get(existing.clientId);
+          if (prevConn && !prevConn.ws) {
+            this.clients.delete(existing.clientId);
+          }
+        }
         existing.clientId = conn.id;
         existing.connected = true;
         existing.name = safeName;
@@ -1051,13 +1321,36 @@ export class CarromRoomManager {
       }
     }
 
-    // Periodic cleanup of stale empty rooms
+    // Periodic cleanup of stale empty rooms and inactive HTTP fallback clients
     this.cleanupAccum += dt;
-    if (this.cleanupAccum > 30) {
+    if (this.cleanupAccum > 15) {
       this.cleanupAccum = 0;
       for (const [code, room] of this.rooms.entries()) {
+        let changed = false;
+        for (const slot of room.slots) {
+          if (!slot || slot.isBot || !slot.connected || !slot.clientId) continue;
+          const conn = this.clients.get(slot.clientId);
+          if (!conn) {
+            slot.connected = false;
+            slot.clientId = null;
+            changed = true;
+          } else if (!conn.ws && now - conn.lastSeenAt > 20_000) {
+            this.clients.delete(conn.id);
+            if (room.status === 'LOBBY') {
+              room.slots[slot.slotId] = null;
+            } else {
+              slot.connected = false;
+              slot.clientId = null;
+            }
+            changed = true;
+          }
+        }
+        if (changed) {
+          this.transferHostIfNeeded(room);
+          this.broadcastToRoom(room, { type: 'room_state', room: this.buildLobbyState(room) });
+        }
         const anyHuman = room.slots.some((s) => s && !s.isBot && s.connected);
-        if (!anyHuman && now - room.lastActivityAt > 120_000) {
+        if (!anyHuman && (room.status === 'LOBBY' || now - room.lastActivityAt > 120_000)) {
           this.rooms.delete(code);
         }
       }
